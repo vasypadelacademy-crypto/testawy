@@ -1,0 +1,160 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+    function isSignedIn() { 
+      return request.auth != null; 
+    }
+    
+    function isMasterAdmin() {
+      return isSignedIn() && request.auth.token.email == 'vasy.padelacademy@gmail.com';
+    }
+
+    function isAdmin() { 
+      return isMasterAdmin() || (
+        isSignedIn() && 
+        exists(/databases/$(database)/documents/appUsers/$(request.auth.uid)) && 
+        get(/databases/$(database)/documents/appUsers/$(request.auth.uid)).data.role == 'admin'
+      ); 
+    }
+    
+    function isOwner(data) { return isSignedIn() && data.ownerId == request.auth.uid; }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\\\-]+$'); }
+
+    // --- Entity Specific Validations ---
+    function isValidPlayerBase(data) {
+      return data.keys().hasAll(['name', 'ownerId', 'createdAt']) && 
+             data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 100)) &&
+             (!('phone' in data) || (data.phone is string && data.phone.size() <= 20));
+    }
+
+    function isValidPackageBase(data) {
+      return data.keys().hasAll(['playerId', 'packageTypeCode', 'startDate', 'ownerId', 'createdAt']) &&
+             data.playerId is string && data.packageTypeCode is string &&
+             data.startDate is string && data.startDate.size() == 10 &&
+             (!('totalDue' in data) || data.totalDue is number) &&
+             (!('paidAmount' in data) || data.paidAmount is number);
+    }
+
+    function isValidSession(data) {
+      return data.keys().hasAll(['packageId', 'playerId', 'date', 'status']) &&
+             data.packageId is string && data.playerId is string &&
+             data.date is string && data.date.size() == 10;
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll(['packageId', 'amount', 'date']) &&
+             data.packageId is string && data.amount is number && data.amount > 0 &&
+             data.date is string && data.date.size() == 10;
+    }
+
+    // --- Rules ---
+
+    // Master Data (Admin Only)
+    match /packageTypes/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() && isValidId(id);
+    }
+    match /locations/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() && isValidId(id);
+    }
+    match /levels/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() && isValidId(id);
+    }
+    match /pricingSchemes/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() && isValidId(id);
+    }
+    match /groups/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() && isValidId(id);
+    }
+
+    // App Users
+    match /appUsers/{uid} {
+      // Allow user to get their own doc without recursion
+      allow get: if isSignedIn() && (request.auth.uid == uid || isMasterAdmin());
+      allow list: if isAdmin();
+      allow read: if isSignedIn() && (
+        request.auth.uid == uid || 
+        isMasterAdmin() ||
+        (resource != null && resource.data.email == request.auth.token.email) ||
+        (request.auth.uid != uid && isAdmin())
+      );
+      allow create: if isSignedIn() && (
+        (request.auth.uid == uid && incoming().role == 'visitor' && incoming().email == request.auth.token.email) ||
+        isMasterAdmin() ||
+        isAdmin()
+      );
+      allow update: if isMasterAdmin() || isAdmin() || (isSignedIn() && request.auth.uid == uid && incoming().diff(existing()).affectedKeys().hasOnly(['name']));
+    }
+
+    // Players
+    match /players/{id} {
+      allow read: if isSignedIn() && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(id) && isValidPlayerBase(incoming()) && 
+                       incoming().ownerId == request.auth.uid && 
+                       incoming().createdAt == request.time;
+      allow update: if (isOwner(existing()) || isAdmin()) && isValidId(id) && 
+                       isValidPlayerBase(incoming()) && 
+                       incoming().ownerId == existing().ownerId && 
+                       incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin();
+    }
+
+    // Packages
+    match /packages/{id} {
+      allow read: if isSignedIn() && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(id) && isValidPackageBase(incoming()) && 
+                       incoming().ownerId == request.auth.uid && 
+                       incoming().createdAt == request.time &&
+                       exists(/databases/$(database)/documents/players/$(incoming().playerId));
+      allow update: if (isOwner(existing()) || isAdmin()) && isValidId(id) && 
+                       isValidPackageBase(incoming()) && (
+        incoming().playerId == existing().playerId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Sessions
+    match /sessions/{id} {
+      allow read: if isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(id) && isValidSession(incoming());
+      allow update: if isSignedIn() && isValidId(id) && isValidSession(incoming());
+    }
+
+    // Payments
+    match /payments/{id} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(id) && isValidPayment(incoming());
+      allow update: if isAdmin() && isValidId(id) && isValidPayment(incoming());
+    }
+
+    // Reminders
+    match /reminders/{id} {
+      allow read, write: if isSignedIn();
+    }
+
+    // Evaluations
+    match /evaluations/{id} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && isValidId(id);
+    }
+  }
+}
